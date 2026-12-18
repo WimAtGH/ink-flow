@@ -16,11 +16,12 @@ canvas{display:block;width:100%;height:100%}
 .lbl{color:rgba(255,255,255,.8);font:11px -apple-system,sans-serif;text-transform:uppercase;letter-spacing:1px}
 #dopplerSlider{-webkit-appearance:none;appearance:none;width:120px;height:6px;border-radius:3px;background:linear-gradient(90deg,#2196F3,#9C27B0,#F44336);outline:none}
 #dopplerSlider::-webkit-slider-thumb{-webkit-appearance:none;width:22px;height:22px;border-radius:50%;background:#fff;box-shadow:0 2px 6px rgba(0,0,0,.3)}
-#paintBtn,#clearBtn,#undoBtn,#flipBtn{width:40px;height:40px;border-radius:50%;border:2px solid rgba(255,255,255,.4);background:transparent;color:#fff;font-size:16px;display:flex;align-items:center;justify-content:center}
+#paintBtn,#clearBtn,#undoBtn,#flipBtn,#levelBtn{width:40px;height:40px;border-radius:50%;border:2px solid rgba(255,255,255,.4);background:transparent;color:#fff;font-size:16px;display:flex;align-items:center;justify-content:center}
 #paintBtn.active{background:rgba(255,255,255,.2);border-color:#fff;box-shadow:0 0 12px rgba(255,255,255,.4)}
 #startBtn{position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);padding:18px 36px;font:18px -apple-system,sans-serif;background:rgba(255,255,255,.14);border:2px solid rgba(255,255,255,.6);color:#fff;border-radius:30px;z-index:200}
 #status{position:fixed;top:calc(20px + env(safe-area-inset-top,0px));left:50%;transform:translateX(-50%);color:rgba(255,255,255,.7);font:12px -apple-system,sans-serif;z-index:100;transition:opacity .5s;text-align:center;pointer-events:none}
 #errBox{position:fixed;top:calc(54px + env(safe-area-inset-top,0px));left:50%;transform:translateX(-50%);max-width:92vw;color:#ff8a80;background:rgba(60,0,0,.85);font:12px monospace;padding:8px 12px;border-radius:8px;z-index:300;display:none;white-space:pre-wrap}
+#dbg{position:fixed;left:8px;top:calc(8px + env(safe-area-inset-top,0px));color:rgba(255,255,255,.35);font:10px monospace;z-index:100;pointer-events:none}
 .drop{position:fixed;pointer-events:none;border-radius:50%;width:30px;height:30px;animation:d .6s ease-out forwards;z-index:50}
 @keyframes d{0%{transform:scale(0);opacity:1}100%{transform:scale(3);opacity:0}}
 </style>
@@ -29,6 +30,7 @@ canvas{display:block;width:100%;height:100%}
 <button id="startBtn" type="button">Tap to Start Ink Flow</button>
 <div id="status">Tap anywhere to drop ink • Tilt to flow</div>
 <div id="errBox"></div>
+<div id="dbg"></div>
 <div id="ui">
 <input type="color" id="colorPicker" value="#00aaff">
 <button id="paintBtn" type="button">🎨</button>
@@ -37,6 +39,7 @@ canvas{display:block;width:100%;height:100%}
 <button id="undoBtn" type="button" title="Undo">↶</button>
 <button id="clearBtn" type="button" title="Clear">✕</button>
 <button id="flipBtn" type="button" title="Flip tilt direction">⇅</button>
+<button id="levelBtn" type="button" title="Set level: current pose becomes zero tilt">⌖</button>
 </div>
 <canvas id="canvas"></canvas>
 <script>
@@ -155,7 +158,7 @@ const gradFrag=H+`uniform sampler2D uPressure,uVelocity;uniform float doppler;
 void main(){float L=texture(uPressure,vL).x,R=texture(uPressure,vR).x,T=texture(uPressure,vT).x,B=texture(uPressure,vB).x;
 vec2 vel=texture(uVelocity,vUv).xy;vel-=vec2(R-L,T-B)*(1.0+(doppler-0.5)*0.8);vec2 e=min(vUv,1.0-vUv);vel*=smoothstep(0.0,0.03,min(e.x,e.y));fragColor=vec4(vel,0.0,1.0);}`;
 const forceFrag=H+`uniform sampler2D uVelocity;uniform vec2 force;uniform float dt,gyroscope;
-void main(){vec2 vel=texture(uVelocity,vUv).xy;vel+=force*dt*1600.0;
+void main(){vec2 vel=texture(uVelocity,vUv).xy;vel+=force*dt*4000.0;
 float a=gyroscope*3.14159;vel+=vec2(cos(a),sin(a))*0.01;fragColor=vec4(vel,0.0,1.0);}`;
 const displayFrag=H+`uniform sampler2D uTexture,uVelocity;uniform float doppler;
 void main(){vec4 pd=texture(uTexture,vUv);vec3 color=pd.rgb;float a=pd.a;vec2 vel=texture(uVelocity,vUv).xy;
@@ -274,6 +277,7 @@ $('colorPicker').addEventListener('input',e=>{
 });
 $('undoBtn').addEventListener('click',undo);
 $('flipBtn').addEventListener('click',()=>{tiltFlip*=-1});
+$('levelBtn').addEventListener('click',calibrate);
 $('dopplerSlider').addEventListener('input',e=>{dopplerValue=e.target.value/100});
 $('paintBtn').addEventListener('click',()=>{
   paintMode=!paintMode;
@@ -291,9 +295,11 @@ $('clearBtn').addEventListener('click',()=>{
 // iOS reports accelerationIncludingGravity with the opposite sign to the spec.
 const isIOS=/iPad|iPhone|iPod/.test(navigator.userAgent)||(navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1);
 const GSIGN=isIOS?1:-1;let tiltFlip=1;
+let baseX=0,baseY=0,calibrated=false;
+function calibrate(){baseX=accelX;baseY=accelY}
 function handleMotion(ev){
   const a=ev.accelerationIncludingGravity,r=ev.rotationRate;
-  if(a){accelX=a.x||0;accelY=a.y||0}
+  if(a){accelX=a.x||0;accelY=a.y||0;if(!calibrated){calibrate();calibrated=true}}
   if(r)gyroGamma+=(r.gamma||0)*.01;
   if(!motionEnabled){const s=$('status');s.textContent='Tilt active • pour ink, then tilt';s.style.opacity='1';setTimeout(()=>{s.style.opacity='0'},3000)}
   motionEnabled=true;
@@ -329,9 +335,10 @@ function update(now){
 
   if(pointerDown&&!paintMode){holdT+=dt;splat(prevX/width,1-prevY/height,0,0,currentColor,Math.min(3,.5+holdT*1.5))}
   if(motionEnabled){
-    const gx=GSIGN*tiltFlip*accelX,gy=GSIGN*tiltFlip*accelY,th=screenAngle()*Math.PI/180,c=Math.cos(th),s=Math.sin(th);
+    const gx=GSIGN*tiltFlip*(accelX-baseX),gy=GSIGN*tiltFlip*(accelY-baseY),th=screenAngle()*Math.PI/180,c=Math.cos(th),s=Math.sin(th);
     const fx=(gx*c-gy*s)*.02,fy=(gx*s+gy*c)*.02;
-    if(Math.abs(fx)>.01||Math.abs(fy)>.01){
+    $('dbg').textContent=`ax ${accelX.toFixed(1)} ay ${accelY.toFixed(1)} ang ${screenAngle()} fx ${fx.toFixed(3)} fy ${fy.toFixed(3)}`;
+    if(Math.abs(fx)>.004||Math.abs(fy)>.004){
       pass(forceProg,velocity.write,u=>{
         tex(0,velocity.read.texture,u.uVelocity);
         gl.uniform2f(u.force,fx,fy);gl.uniform1f(u.dt,dt);gl.uniform1f(u.gyroscope,gyroGamma*.01);
