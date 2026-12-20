@@ -1,0 +1,356 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no, viewport-fit=cover">
+<title>Acrylic Pour</title>
+<meta name="claude:search" content="An acrylic pouring simulator. Pick a color, tap or hold to pour paint onto a dark canvas, then tilt the phone or tablet so the paints slide and mix. Includes stir mode, undo, clear and a flow speed slider. Similar to a fluid art or paint pouring toy.">
+<style>
+*{margin:0;padding:0;box-sizing:border-box;touch-action:none;-webkit-user-select:none;user-select:none}
+html,body{width:100%;height:100%;overflow:hidden;background:#000}
+canvas{display:block;width:100%;height:100%}
+#ui{position:fixed;bottom:calc(20px + env(safe-area-inset-bottom,0px));left:50%;transform:translateX(-50%);display:flex;gap:10px;align-items:center;z-index:100;background:rgba(0,0,0,.7);padding:10px 16px;border-radius:30px;-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px)}
+#colorPicker{width:44px;height:44px;border:none;border-radius:50%;background:none;padding:0}
+#colorPicker::-webkit-color-swatch-wrapper{padding:0}
+#colorPicker::-webkit-color-swatch{border:2px solid rgba(255,255,255,.6);border-radius:50%}
+.lbl{color:rgba(255,255,255,.8);font:11px -apple-system,sans-serif;text-transform:uppercase;letter-spacing:1px}
+#flowSlider{-webkit-appearance:none;appearance:none;width:110px;height:6px;border-radius:3px;background:linear-gradient(90deg,#555,#fff);outline:none}
+#flowSlider::-webkit-slider-thumb{-webkit-appearance:none;width:22px;height:22px;border-radius:50%;background:#fff;box-shadow:0 2px 6px rgba(0,0,0,.3)}
+.b{width:40px;height:40px;border-radius:50%;border:2px solid rgba(255,255,255,.4);background:transparent;color:#fff;font-size:16px;display:flex;align-items:center;justify-content:center;flex:none}
+.b.active{background:rgba(255,255,255,.2);border-color:#fff;box-shadow:0 0 12px rgba(255,255,255,.4)}
+#startBtn{position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);padding:18px 36px;font:18px -apple-system,sans-serif;background:rgba(255,255,255,.14);border:2px solid rgba(255,255,255,.6);color:#fff;border-radius:30px;z-index:200}
+#status{position:fixed;top:calc(20px + env(safe-area-inset-top,0px));left:50%;transform:translateX(-50%);color:rgba(255,255,255,.8);font:13px -apple-system,sans-serif;z-index:100;transition:opacity .5s;text-align:center;pointer-events:none}
+#errBox{position:fixed;top:calc(54px + env(safe-area-inset-top,0px));left:50%;transform:translateX(-50%);max-width:92vw;color:#ff8a80;background:rgba(60,0,0,.85);font:12px monospace;padding:8px 12px;border-radius:8px;z-index:300;display:none;white-space:pre-wrap}
+#dbg{position:fixed;left:8px;top:calc(8px + env(safe-area-inset-top,0px));color:rgba(255,255,255,.35);font:10px monospace;z-index:100;pointer-events:none}
+</style>
+</head>
+<body>
+<button id="startBtn" type="button">Tap to Start</button>
+<div id="status">Tap to pour • hold to pour more • tilt to mix</div>
+<div id="errBox"></div>
+<div id="dbg"></div>
+<div id="ui">
+<input type="color" id="colorPicker" value="#00aaff">
+<button class="b" id="stirBtn" type="button" title="Stir mode: drag to stir the paint">🌀</button>
+<span class="lbl">Flow</span>
+<input type="range" id="flowSlider" min="0" max="100" value="50">
+<button class="b" id="undoBtn" type="button" title="Undo">↶</button>
+<button class="b" id="clearBtn" type="button" title="Clear">✕</button>
+<button class="b" id="flipBtn" type="button" title="Flip tilt direction">⇅</button>
+<button class="b" id="levelBtn" type="button" title="Set level: current pose becomes zero tilt">⌖</button>
+<button class="b" id="rotBtn" type="button" title="Rotate tilt orientation">⟳</button>
+</div>
+<canvas id="canvas"></canvas>
+<script>
+const $=id=>document.getElementById(id);
+function showError(m){console.error(m);const e=$('errBox');e.style.display='block';e.textContent=String(m)}
+window.addEventListener('error',e=>showError(e.message||e.error));
+let sayT;
+function say(m,ms){const s=$('status');s.textContent=m;s.style.opacity='1';clearTimeout(sayT);sayT=setTimeout(()=>{s.style.opacity='0'},ms||2500)}
+
+const canvas=$('canvas');
+const gl=canvas.getContext('webgl2',{alpha:false,antialias:false,preserveDrawingBuffer:false});
+if(!gl){showError('WebGL2 is not supported on this device.');throw new Error('WebGL2 required')}
+
+let pw=16,ph=16,fw=16,fh=16,CW=1,CH=1;
+let paint,velocity,pressure,divergence,hat,ready=false,fmt=null,undoStack=[];
+let color=[0,.67,1],stirMode=false,pointerDown=false,px=.5,py=.5,holdT=0,stirT=0;
+let beta=0,gamma=0,beta0=0,gamma0=0,haveOri=false,mapAngle=0,flip=1,tx=0,ty=0,flowMul=1.2;
+
+function createFBO(w,h,filter){
+  const texture=gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D,texture);
+  for(const [p,v] of [[gl.TEXTURE_MIN_FILTER,filter],[gl.TEXTURE_MAG_FILTER,filter],[gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE],[gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE]])gl.texParameteri(gl.TEXTURE_2D,p,v);
+  gl.texImage2D(gl.TEXTURE_2D,0,fmt.i,w,h,0,gl.RGBA,fmt.t,null);
+  const fbo=gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER,fbo);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,texture,0);
+  const ok=gl.checkFramebufferStatus(gl.FRAMEBUFFER)===gl.FRAMEBUFFER_COMPLETE;
+  gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+  if(!ok){gl.deleteFramebuffer(fbo);gl.deleteTexture(texture);return null}
+  return {texture,fbo,width:w,height:h};
+}
+function createDouble(w,h,filter){
+  let a=createFBO(w,h,filter),b=createFBO(w,h,filter);
+  if(!a||!b)return null;
+  return {get read(){return a},get write(){return b},swap(){const t=a;a=b;b=t}};
+}
+function freeFBO(s){gl.deleteFramebuffer(s.fbo);gl.deleteTexture(s.texture)}
+
+// Half-float is always linearly filterable in WebGL2; 32-bit float is not on iOS.
+function pickFormat(){
+  gl.getExtension('EXT_color_buffer_float');
+  gl.getExtension('EXT_color_buffer_half_float');
+  const lin=!!gl.getExtension('OES_texture_float_linear');
+  for(const c of [{i:gl.RGBA16F,t:gl.HALF_FLOAT,f:gl.LINEAR},{i:gl.RGBA32F,t:gl.FLOAT,f:lin?gl.LINEAR:gl.NEAREST}]){
+    fmt=c;const f=createFBO(4,4,c.f);
+    if(f){freeFBO(f);return}
+  }
+  fmt=null;showError('This device cannot render to float textures.');
+}
+function initFBOs(){
+  undoStack.forEach(freeFBO);undoStack=[];
+  if(!fmt)return;
+  paint=createDouble(pw,ph,fmt.f);
+  velocity=createDouble(fw,fh,fmt.f);
+  pressure=createDouble(fw,fh,gl.NEAREST);
+  divergence=createFBO(fw,fh,gl.NEAREST);
+  hat=createFBO(pw,ph,fmt.f);
+  ready=Boolean(paint&&velocity&&pressure&&divergence&&hat);
+  if(!ready)showError('Framebuffer incomplete.');
+}
+function resize(){
+  const dpr=Math.min(window.devicePixelRatio||1,2);
+  CW=Math.max(1,window.innerWidth);CH=Math.max(1,window.innerHeight);
+  const cw=Math.floor(CW*dpr),ch=Math.floor(CH*dpr);
+  if(cw===canvas.width&&ch===canvas.height&&ready)return;
+  canvas.width=cw;canvas.height=ch;
+  pw=Math.max(16,Math.min(2048,Math.floor(CW*1.25)));ph=Math.max(16,Math.min(2048,Math.floor(CH*1.25)));
+  fw=Math.max(16,Math.floor(CW*.3));fh=Math.max(16,Math.floor(CH*.3));
+  initFBOs();
+}
+
+const baseVert=`#version 300 es
+layout(location=0) in vec2 aPosition;
+out vec2 vUv;out vec2 vL,vR,vT,vB;
+uniform vec2 texelSize;
+void main(){
+  vUv=aPosition*0.5+0.5;
+  vL=vUv-vec2(texelSize.x,0.0);vR=vUv+vec2(texelSize.x,0.0);
+  vT=vUv+vec2(0.0,texelSize.y);vB=vUv-vec2(0.0,texelSize.y);
+  gl_Position=vec4(aPosition,0.0,1.0);
+}`;
+const H=`#version 300 es
+precision highp float;precision highp sampler2D;
+in vec2 vUv;in vec2 vL,vR,vT,vB;
+out vec4 fragColor;
+`;
+// A crisp round blob of opaque paint laid over whatever is there.
+const dropFrag=H+`uniform sampler2D uTarget;uniform vec3 color;uniform vec2 point;uniform float radius,aspectRatio;
+void main(){vec2 p=vUv-point;p.x*=aspectRatio;float a=1.0-smoothstep(radius*0.9,radius,length(p));
+fragColor=texture(uTarget,vUv)*(1.0-a)+vec4(color,1.0)*a;}`;
+// Finger stirring adds velocity to the swirl field.
+const stirFrag=H+`uniform sampler2D uTarget;uniform vec2 force,point;uniform float radius,aspectRatio;
+void main(){vec2 p=vUv-point;p.x*=aspectRatio;float d=exp(-dot(p,p)/radius);
+fragColor=vec4(texture(uTarget,vUv).xy+force*d,0.0,1.0);}`;
+const advVelFrag=H+`uniform sampler2D uVelocity;uniform float dt,dissipation;uniform vec2 texelSize;
+void main(){vec2 v=texture(uVelocity,vUv).xy;fragColor=texture(uVelocity,vUv-dt*v*texelSize)*dissipation;}`;
+// Paint slides downhill by the tilt drift. Light paints run faster than dark ones,
+// and the paint blurs a little only while it moves, which is what mixes the colors.
+const advPaintFrag=H+`uniform sampler2D uVelocity,uPaint,uHat;uniform vec2 vscale,drift,texelSize;uniform float dt,mixAmt;uniform int stage;
+void main(){
+  vec4 here=texture(uPaint,vUv);
+  float luma=dot(here.rgb,vec3(0.3,0.6,0.1))/max(here.a,0.001);
+  float visc=(0.7+0.6*luma)*(0.88+0.24*sin(vUv.x*11.0+3.0*sin(vUv.y*9.0)));
+  vec2 dr=drift*visc;
+  dr.x*=dr.x>0.0?smoothstep(0.0,0.02,1.0-vUv.x):smoothstep(0.0,0.02,vUv.x);
+  dr.y*=dr.y>0.0?smoothstep(0.0,0.02,1.0-vUv.y):smoothstep(0.0,0.02,vUv.y);
+  vec2 v=texture(uVelocity,vUv).xy*vscale+dr;
+  vec2 c=vUv-dt*v;
+  vec4 s=texture(uPaint,c);
+  if(stage==0){fragColor=s;return;}
+  vec4 hat=texture(uHat,vUv);
+  vec4 corr=hat+0.5*(here-texture(uHat,vUv+dt*v));
+  vec2 base=(floor(c/texelSize-0.5)+0.5)*texelSize;
+  vec4 q0=texture(uPaint,base),q1=texture(uPaint,base+vec2(texelSize.x,0.0)),q2=texture(uPaint,base+vec2(0.0,texelSize.y)),q3=texture(uPaint,base+texelSize);
+  vec4 r=clamp(corr,min(min(q0,q1),min(q2,q3)),max(max(q0,q1),max(q2,q3)));
+  fragColor=mix(r,(q0+q1+q2+q3)*0.25,mixAmt*clamp(length(v)*8.0,0.0,1.0));
+  
+  
+}`;
+const buoyFrag=H+`uniform sampler2D uVelocity,uPaint;uniform vec2 g;uniform float dt;
+void main(){vec4 p=texture(uPaint,vUv);float luma=dot(p.rgb,vec3(0.3,0.6,0.1))/max(p.a,0.001);
+float rho=p.a*(0.55+0.9*luma);fragColor=vec4(texture(uVelocity,vUv).xy+g*rho*dt,0.0,1.0);}`;
+const divFrag=H+`uniform sampler2D uVelocity;
+void main(){float L=texture(uVelocity,vL).x,R=texture(uVelocity,vR).x,T=texture(uVelocity,vT).y,B=texture(uVelocity,vB).y;
+fragColor=vec4((R-L+T-B)*0.5,0.0,0.0,1.0);}`;
+const presFrag=H+`uniform sampler2D uPressure,uDivergence;
+void main(){float L=texture(uPressure,vL).x,R=texture(uPressure,vR).x,T=texture(uPressure,vT).x,B=texture(uPressure,vB).x;
+fragColor=vec4((L+R+B+T-texture(uDivergence,vUv).x)*0.25,0.0,0.0,1.0);}`;
+const gradFrag=H+`uniform sampler2D uPressure,uVelocity;
+void main(){float L=texture(uPressure,vL).x,R=texture(uPressure,vR).x,T=texture(uPressure,vT).x,B=texture(uPressure,vB).x;
+vec2 vel=texture(uVelocity,vUv).xy-vec2(R-L,T-B);vec2 e=min(vUv,1.0-vUv);
+vel*=smoothstep(0.0,0.03,min(e.x,e.y));fragColor=vec4(vel,0.0,1.0);}`;
+const copyFrag=H+`uniform sampler2D uTexture;uniform float value;
+void main(){fragColor=value*texture(uTexture,vUv);}`;
+const displayFrag=H+`uniform sampler2D uTexture;uniform vec2 texelSize;
+void main(){vec4 p=texture(uTexture,vUv);float w=max(fwidth(p.a)*0.75,0.02);float a=smoothstep(0.4-w,0.4+w,p.a);vec3 col=clamp(p.rgb/max(p.a,0.001),0.0,1.0);
+vec2 o=texelSize*4.0;float hx=texture(uTexture,vUv+vec2(o.x,0.0)).a-texture(uTexture,vUv-vec2(o.x,0.0)).a;float hy=texture(uTexture,vUv+vec2(0.0,o.y)).a-texture(uTexture,vUv-vec2(0.0,o.y)).a;
+vec3 c=vec3(0.07)*(1.0-a)+a*(col+clamp(hy-hx,-0.25,0.25)*0.6);
+fragColor=vec4(clamp(c,0.0,1.0),1.0);}`;
+
+function compile(type,src){
+  const s=gl.createShader(type);gl.shaderSource(s,src);gl.compileShader(s);
+  if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))showError('Shader error: '+gl.getShaderInfoLog(s));
+  return s;
+}
+function prog(frag){
+  const p=gl.createProgram();
+  gl.attachShader(p,compile(gl.VERTEX_SHADER,baseVert));
+  gl.attachShader(p,compile(gl.FRAGMENT_SHADER,frag));
+  gl.bindAttribLocation(p,0,'aPosition');
+  gl.linkProgram(p);
+  if(!gl.getProgramParameter(p,gl.LINK_STATUS))showError('Link error: '+gl.getProgramInfoLog(p));
+  const uniforms={},n=gl.getProgramParameter(p,gl.ACTIVE_UNIFORMS);
+  for(let i=0;i<n;i++){const info=gl.getActiveUniform(p,i);uniforms[info.name]=gl.getUniformLocation(p,info.name)}
+  return {program:p,uniforms};
+}
+const dropP=prog(dropFrag),stirP=prog(stirFrag),advVelP=prog(advVelFrag),advPaintP=prog(advPaintFrag),
+  buoyP=prog(buoyFrag),divP=prog(divFrag),presP=prog(presFrag),gradP=prog(gradFrag),copyP=prog(copyFrag),displayP=prog(displayFrag);
+
+const quadVAO=gl.createVertexArray();
+gl.bindVertexArray(quadVAO);
+gl.bindBuffer(gl.ARRAY_BUFFER,gl.createBuffer());
+gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,1,-1,-1,1,1,1]),gl.STATIC_DRAW);
+gl.enableVertexAttribArray(0);
+gl.vertexAttribPointer(0,2,gl.FLOAT,false,0,0);
+
+pickFormat();
+resize();
+window.addEventListener('resize',resize);
+
+function blit(t){
+  if(t){gl.viewport(0,0,t.width,t.height);gl.bindFramebuffer(gl.FRAMEBUFFER,t.fbo)}
+  else{gl.viewport(0,0,canvas.width,canvas.height);gl.bindFramebuffer(gl.FRAMEBUFFER,null)}
+  gl.drawArrays(gl.TRIANGLE_STRIP,0,4);
+}
+function use(p){gl.useProgram(p.program);gl.bindVertexArray(quadVAO);return p.uniforms}
+function tex(unit,t,loc){gl.activeTexture(gl.TEXTURE0+unit);gl.bindTexture(gl.TEXTURE_2D,t);gl.uniform1i(loc,unit)}
+function ts(u,w,h){gl.uniform2f(u.texelSize,1/w,1/h)}
+function run(p,target,setup){const u=use(p);setup(u);blit(target)}
+const aspect=()=>canvas.width/Math.max(canvas.height,1);
+
+function drop(x,y,r){
+  if(!ready)return;
+  run(dropP,paint.write,u=>{
+    tex(0,paint.read.texture,u.uTarget);gl.uniform3f(u.color,color[0],color[1],color[2]);
+    gl.uniform2f(u.point,x,y);gl.uniform1f(u.radius,r);gl.uniform1f(u.aspectRatio,aspect());
+  });paint.swap();
+}
+function stir(x,y,dx,dy){
+  if(!ready)return;
+  stirT=2.5;
+  run(stirP,velocity.write,u=>{
+    tex(0,velocity.read.texture,u.uTarget);gl.uniform2f(u.force,dx*fw*40,dy*fh*40);
+    gl.uniform2f(u.point,x,y);gl.uniform1f(u.radius,.003);gl.uniform1f(u.aspectRatio,aspect());
+  });velocity.swap();
+}
+function scale(target,src,v){run(copyP,target,u=>{gl.uniform1f(u.value,v);tex(0,src,u.uTexture)})}
+function clearVel(){scale(velocity.write,velocity.read.texture,0);velocity.swap()}
+function snapshot(){
+  if(!ready)return;
+  const s=createFBO(pw,ph,fmt.f);if(!s)return;
+  scale(s,paint.read.texture,1);
+  undoStack.push(s);
+  if(undoStack.length>6)freeFBO(undoStack.shift());
+}
+function undo(){
+  const s=undoStack.pop();if(!s||!ready)return;
+  scale(paint.write,s.texture,1);paint.swap();clearVel();freeFBO(s);
+}
+
+const ptr=e=>{px=e.clientX/CW;py=1-e.clientY/CH};
+canvas.addEventListener('pointerdown',e=>{
+  ptr(e);snapshot();pointerDown=true;holdT=0;
+  if(!stirMode)drop(px,py,.035);
+});
+canvas.addEventListener('pointermove',e=>{
+  if(!pointerDown)return;
+  const ox=px,oy=py;ptr(e);
+  if(stirMode)stir(px,py,px-ox,py-oy);
+});
+window.addEventListener('pointerup',()=>{pointerDown=false});
+window.addEventListener('pointercancel',()=>{pointerDown=false});
+
+$('colorPicker').addEventListener('input',e=>{
+  const h=e.target.value;color=[1,3,5].map(i=>parseInt(h.slice(i,i+2),16)/255);
+});
+$('flowSlider').addEventListener('input',e=>{flowMul=.2+e.target.value/50});
+$('stirBtn').addEventListener('click',()=>{
+  stirMode=!stirMode;$('stirBtn').classList.toggle('active',stirMode);
+  say(stirMode?'Stir mode: drag to stir the paint':'Pour mode: tap or hold to pour',2000);
+});
+$('undoBtn').addEventListener('click',undo);
+$('clearBtn').addEventListener('click',()=>{
+  if(!ready)return;snapshot();scale(paint.write,paint.read.texture,0);paint.swap();clearVel();
+});
+$('flipBtn').addEventListener('click',()=>{flip*=-1;say('Tilt direction flipped',1500)});
+$('levelBtn').addEventListener('click',()=>{calibrate();say('Level set to current pose',1500)});
+$('rotBtn').addEventListener('click',()=>{
+  mapAngle=(mapAngle+90)%360;calibrate();
+  say('Tilt orientation: '+['Portrait','Landscape ↺','Upside down','Landscape ↻'][mapAngle/90],2500);
+});
+
+// Tilt: deviceorientation gives the same angles on every device, unlike raw accelerometer signs.
+function calibrate(){beta0=beta;gamma0=gamma}
+const wrap=a=>((a+540)%360)-180;
+function onOri(e){
+  if(e.beta==null)return;
+  beta=e.beta;gamma=e.gamma||0;
+  if(!haveOri){haveOri=true;calibrate();say('Tilt active • pour paint, then tilt',3000)}
+}
+$('startBtn').addEventListener('click',async()=>{
+  $('startBtn').style.display='none';
+  say('Tap to pour • hold to pour more • tilt to mix',5000);
+  try{
+    const DO=window.DeviceOrientationEvent;
+    if(DO&&typeof DO.requestPermission==='function'){
+      const p=await DO.requestPermission();
+      if(p==='granted')window.addEventListener('deviceorientation',onOri);
+    }else window.addEventListener('deviceorientation',onOri);
+  }catch(e){console.log('Motion unavailable:',e)}
+  setTimeout(()=>{if(!haveOri)say('Motion sensors unavailable here. Open this page in Safari over HTTPS to use tilt.',6000)},2000);
+});
+
+let last=performance.now();
+function update(now){
+  requestAnimationFrame(update);
+  const dt=Math.min((now-last)/1000,.033);last=now;
+  if(!ready)return;
+
+  if(pointerDown&&!stirMode){holdT+=dt;drop(px,py,Math.min(.22,.035+holdT*.05))}
+
+  // Tilt to screen-space downhill direction, smoothed for inertia.
+  const db=wrap(beta-beta0)*Math.PI/180,dg=(gamma-gamma0)*Math.PI/180;
+  const gx=Math.sin(dg)*flip,gy=-Math.sin(db)*flip;
+  const th=mapAngle*Math.PI/180,c=Math.cos(th),s=Math.sin(th);
+  let sx=gx*c-gy*s,sy=gx*s+gy*c;
+  if(Math.hypot(sx,sy)<.03){sx=0;sy=0}
+  const k=Math.min(1,dt*3);tx+=(sx-tx)*k;ty+=(sy-ty)*k;
+  const dX=tx*.2*flowMul,dY=ty*.2*flowMul;
+  if(haveOri)$('dbg').textContent=`beta ${beta.toFixed(0)} gamma ${gamma.toFixed(0)} ang ${mapAngle} tilt ${tx.toFixed(2)},${ty.toFixed(2)}`;
+
+  if(Math.hypot(tx,ty)>.02)stirT=Math.max(stirT,1.5);
+  const wasFlow=stirT>0;stirT=Math.max(0,stirT-dt);if(wasFlow&&stirT===0)clearVel();
+  if(stirT>0){
+    run(buoyP,velocity.write,u=>{
+      tex(0,velocity.read.texture,u.uVelocity);tex(1,paint.read.texture,u.uPaint);
+      gl.uniform2f(u.g,tx*5*flowMul*fw,ty*5*flowMul*fh);gl.uniform1f(u.dt,dt);
+    });velocity.swap();
+    run(advVelP,velocity.write,u=>{
+      tex(0,velocity.read.texture,u.uVelocity);gl.uniform1f(u.dt,dt);
+      gl.uniform1f(u.dissipation,Math.pow(.94,dt*60));ts(u,fw,fh);
+    });velocity.swap();
+    run(divP,divergence,u=>{tex(0,velocity.read.texture,u.uVelocity);ts(u,fw,fh)});
+    scale(pressure.write,pressure.read.texture,.8);pressure.swap();
+    {
+      const u=use(presP);ts(u,fw,fh);tex(1,divergence.texture,u.uDivergence);
+      for(let i=0;i<16;i++){tex(0,pressure.read.texture,u.uPressure);blit(pressure.write);pressure.swap()}
+    }
+    run(gradP,velocity.write,u=>{
+      tex(0,pressure.read.texture,u.uPressure);tex(1,velocity.read.texture,u.uVelocity);ts(u,fw,fh);
+    });velocity.swap();
+  }
+  if(stirT>0||Math.abs(dX)+Math.abs(dY)>1e-4){
+    for(const st of [0,1]){run(advPaintP,st?paint.write:hat,u=>{gl.uniform1i(u.stage,st);if(st)tex(2,hat.texture,u.uHat);
+      tex(0,velocity.read.texture,u.uVelocity);tex(1,paint.read.texture,u.uPaint);
+      gl.uniform2f(u.vscale,1/fw,1/fh);gl.uniform2f(u.drift,dX,dY);
+      gl.uniform1f(u.dt,dt);gl.uniform1f(u.mixAmt,.05*dt*60);ts(u,pw,ph);
+    });}paint.swap();
+  }
+  run(displayP,null,u=>{tex(0,paint.read.texture,u.uTexture);ts(u,pw,ph)});
+}
+requestAnimationFrame(update);
+</script>
+</body>
+</html>
